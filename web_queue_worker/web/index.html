@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Web–Queue–Worker — Байдаков</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f7f6f1;color:#242821;font:15px system-ui,sans-serif}
+header,main{max-width:1060px;margin:auto;padding-inline:24px}
+header{padding-top:32px;padding-bottom:22px;border-bottom:1px solid #d5d8ce}
+header p,.muted{color:#536253}h1{font-size:clamp(24px,4vw,36px);margin:0}header p{margin:6px 0 0}
+h2{font-size:19px;margin:0 0 10px}p{line-height:1.55}
+section,details{padding-block:20px;border-bottom:1px solid #d5d8ce}
+form{margin-top:16px}.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
+button,select,input{font:inherit;padding:7px;border:1px solid #b5c0b4;border-radius:4px;color:inherit;background:#fff}
+button{cursor:pointer}button[type=submit]{background:#295e45;color:white;border-color:#295e45}
+label{display:grid;gap:5px;font-size:.86rem}input[type=number]{width:100px}
+#clock{flex:1;min-width:120px;padding:0;accent-color:#295e45}
+#time{min-width:5ch;font-variant-numeric:tabular-nums}
+.route{margin:0;padding:0;display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
+.route div{min-width:0;background:#eef0e8;padding:10px;border-left:3px solid #829882}
+.route dt{font-weight:600}.route dd{margin:0}.route strong{display:block;font-size:1.4rem}
+.chart{margin:14px 0 0}svg{display:block;width:100%;height:auto}
+.table{overflow:auto}table{width:100%;font-size:.85rem;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:7px;text-align:right;border-bottom:1px solid #d5d8ce;white-space:nowrap}td:first-child,th:first-child{text-align:left}
+summary{cursor:pointer;font-size:19px;font-weight:650}.error{color:#9e2525}a{color:#295e45}
+.advanced{margin-top:14px;padding-block:12px;border-bottom:0}
+.advanced summary{font-size:15px}.advanced .controls{margin-top:12px}
+[hidden]{display:none!important}.inline-check{display:flex;align-items:center;margin-top:12px}
+@media(max-width:720px){.route{grid-template-columns:repeat(2,1fr)}}
+</style>
+<header><h1>Модель Web–Queue–Worker</h1><p>Байдаков В. М. · ИУ5-74Б · время модели в секундах</p></header>
+<main>
+<section aria-labelledby="paramsTitle"><h2 id="paramsTitle">Параметры прогона</h2>
+<form id="settings"><div class="controls">
+<label>Сценарий<select id="preset"></select></label>
+<label>Поток, запр./с<input name="rate" type="number" min=".01" max="30" step="any"></label>
+<label>Воркеры<input name="workers" type="number" min="1" max="20"></label>
+<label>Мест в очереди<input name="capacity" type="number" min="0" max="100"></label>
+<label>Среднее воркера, с<input name="mean" type="number" min=".01" max="30" step="any"></label>
+<label>Горизонт, с<input name="horizon" type="number" min="1" max="7200"></label>
+<label>Seed<input name="seed" type="number" min="0" max="4294967295"></label>
+<button type="submit">Рассчитать</button>
+</div><details class="advanced"><summary>Фронтенд, маршрутизация и свой поток</summary>
+<div class="controls">
+<label>Каналов фронтенда<input name="front_channels" type="number" min="1" max="20"></label>
+<label>Мест во входном буфере<input name="front_capacity" type="number" min="0" max="100"></label>
+<label>Доля статики<input name="static_share" type="number" min="0" max="1" step="any"></label>
+<label>Вероятность попадания в кэш<input name="hit_probability" type="number" min="0" max="1" step="any"></label>
+<label>Доля тяжёлых операций<input name="heavy_share" type="number" min="0" max="1" step="any"></label>
+<label>Вероятность потери<input name="loss_probability" type="number" min="0" max="1" step="any"></label>
+</div>
+<div class="controls"><label>CSV поступлений<input id="arrivals" type="file" accept=".csv,text/csv"></label>
+<button type="button" id="demo">Загрузить демопоток</button>
+<button type="button" id="clear" disabled>Сбросить CSV</button></div>
+<p class="muted" id="source">Пуассоновский генератор. Для CSV заголовок arrival_s и время в секундах.</p>
+<p><a href="/data/arrival_demo.csv" download>Скачать образец входных данных</a></p>
+</details>
+<label class="inline-check"><input id="compare" type="checkbox"> Сравнить с базовой конфигурацией на этом же потоке</label>
+<p id="status" role="status" class="muted"></p></form></section>
+<div id="replay" hidden>
+<section><h2>Маршрут запросов</h2>
+<p class="muted">Статика → CDN. Динамика → фронтенд. Тяжёлые операции → очередь сообщений → воркеры.</p>
+<dl class="route" id="flow"></dl></section>
+<section><h2>Очереди во времени</h2>
+<div class="controls"><button id="play">Воспроизвести</button><input id="clock" type="range" min="0" value="0" aria-label="Срез модельного времени"><output id="time"></output></div>
+<p class="muted">Фронтенд показан синей линией, очередь воркеров — зелёной. Отметка показывает выбранное время.</p>
+<figure class="chart"><svg id="chart" viewBox="0 0 760 220" role="img" aria-label="График длины очередей"></svg></figure></section>
+<section><h2>Итоги прогона</h2><p id="overall"></p><div class="controls"><button id="save">Скачать срезы CSV</button><button id="saveRun">Скачать итог CSV</button></div>
+<div id="comparison" hidden></div></section>
+</div>
+<details id="seriesPanel">
+<summary>Серии экспериментов</summary>
+<p>4 800 прогонов: 48 конфигураций, по 100 повторов. В таблице показаны средние и полуширины 95 % доверительных интервалов.</p>
+<label>Серия<select id="seriesMode">
+<option value="Ресурсы">Поток и число воркеров</option>
+<option value="Чувствительность">Буфер и время обработки</option>
+<option value="Фронтенд">Фронтенд и доля статики</option>
+</select></label>
+<p><a href="/results/summary.csv" download>Сводка CSV</a> · <a href="/results/replications.csv" download>Все повторы CSV</a> · <a href="/results/analytical.csv" download>Аналитическая проверка CSV</a></p>
+<div class="table" id="series"></div></details>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let base, arrivalCsv, runResult;
+const labels={Simulation:'Базовый',Rate_6:'Поток 6',Rate_10:'Поток 10',Workers_2:'2 воркера',Workers_4:'4 воркера',Queue_5:'Очередь 5',Queue_20:'Очередь 20',Service_2:'Обработка 2 с',Service_4:'Обработка 4 с'};
+const form=$('settings'), status=$('status'), clock=$('clock');
+let timeline=[], timer;
+const fmt=(x,n=2)=>Number(x).toLocaleString('ru-RU',{maximumFractionDigits:n});
+const pct=x=>fmt(100*x)+' %';
+function apply(params) {
+  Object.entries({...base,...params}).forEach(([key,val])=>form.elements[key].value=val);
+}
+function pause() { clearInterval(timer); timer=null; $('play').textContent='Воспроизвести'; }
+function update() {
+  const x=timeline[+clock.value];
+  $('time').textContent=fmt(x.time,0)+' с';
+  $('flow').innerHTML=[
+    ['Вход',x.arrivals,'запросов всего'],['CDN',x.cdn_done,'завершено · в работе '+x.cdn_busy],
+    ['Фронтенд',x.front_done,'завершено · в очереди '+x.front_queue+' · занято '+x.front_busy+' · кэш '+x.cache_hit+'/'+(x.cache_hit+x.cache_miss)],
+    ['Очередь сообщений',x.worker_queue,'ожидает · отклонено '+x.queue_rejected+' · потеряно '+x.lost],
+    ['Воркеры',x.worker_done,'завершено · занято '+x.worker_busy]
+  ].map(([label,val,note])=>'<div><dt>'+label+'</dt><dd><strong>'+val+'</strong>'+note+'</dd></div>').join('');
+  const cursor=$('cursor'), xPos=35+706*x.time/timeline.at(-1).time;
+  cursor.setAttribute('x1',xPos); cursor.setAttribute('x2',xPos);
+}
+function chart() {
+  const end=timeline.at(-1).time;
+  const max=Math.max(1,...timeline.map(x=>Math.max(x.worker_queue,x.front_queue)));
+  const lines=[['front_queue','#245bc3'],['worker_queue','#147764']].map(([key,color])=>
+    '<polyline fill="none" stroke="'+color+'" stroke-width="2" points="'+timeline.map(x=>
+    (35+706*x.time/end)+','+(183-155*x[key]/max)).join(' ')+'"/>');
+  $('chart').innerHTML='<path d="M35 28V183H741" fill="none" stroke="#71899b"/>'+
+    '<text x="0" y="34">'+max+'</text><text x="18" y="185">0</text>'+
+    '<text x="35" y="210">0 с</text><text x="735" y="210" text-anchor="end">'+end+' с</text>'+
+    lines.join('')+'<line id="cursor" x1="35" x2="35" y1="28" y2="183" stroke="#64748b" stroke-dasharray="4 4"/>';
+}
+form.addEventListener('submit',async e=>{
+  e.preventDefault(); pause();
+  const button=form.querySelector('button[type=submit]'); button.disabled=true;
+  status.className='muted'; status.textContent='Python рассчитывает прогон…';
+  try {
+    const body=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,Number(v)]));
+    if(arrivalCsv!==undefined) body.arrival_csv=arrivalCsv;
+    body.compare=$('compare').checked;
+    const r=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const data=await r.json(); if(!r.ok) throw Error(data.error);
+    runResult=data; timeline=data.timeline; clock.max=timeline.length-1; clock.value=0;
+    chart(); update(); $('replay').hidden=false;
+    const s=data.summary;
+    $('overall').textContent='CDN '+fmt(s.cdn_response,3)+' с · ответ фронтенда '+fmt(s.front_response,3)+
+      ' с · фоновый ответ '+fmt(s.worker_response,3)+' с · загрузка фронтенда '+pct(s.front_util)+
+      ' · загрузка воркеров '+pct(s.worker_util)+' · отказы фронтенда '+pct(s.front_loss)+
+      ' · отказы очереди '+pct(s.queue_loss)+' · потери доставки '+pct(s.message_loss)+
+      ' · попадания в кэш '+pct(s.cache_hit_rate);
+    showComparison(s,data.reference);
+    status.textContent='Прогон рассчитан. Запустите воспроизведение или выберите момент на шкале.';
+  } catch(err) { $('replay').hidden=true; status.className='error'; status.textContent=err.message; }
+  finally {button.disabled=false;}
+});
+clock.oninput=update;
+$('play').onclick=()=>{
+  if(timer) return pause();
+  if(+clock.value===+clock.max) clock.value=0;
+  update(); $('play').textContent='Пауза';
+  timer=setInterval(()=>{clock.value=+clock.value+1;update();if(+clock.value===+clock.max)pause();},160);
+};
+function downloadCsv(filename,rows){
+  const keys=Object.keys(rows[0]);
+  const url=URL.createObjectURL(new Blob([[keys.join(','),...rows.map(x=>keys.map(k=>x[k]).join(','))].join('\n')],{type:'text/csv'}));
+  const link=document.createElement('a'); link.href=url; link.download=filename; link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+$('save').onclick=()=>downloadCsv('timeline.csv',timeline);
+$('saveRun').onclick=()=>downloadCsv('run.csv',[{source:runResult.source,...runResult.inputs,...runResult.summary}]);
+function showComparison(current,reference){
+  const panel=$('comparison'); panel.hidden=!reference;
+  if(!reference){panel.replaceChildren();return;}
+  const metrics=[
+    ['Входящий поток, запросов','arrivals',1],
+    ['Завершено фоном','worker_done',1],
+    ['Фоновый ответ, с','worker_response',1],
+    ['Загрузка воркеров, %','worker_util',100],
+    ['Отказы очереди, %','queue_loss',100],
+    ['Отказы фронтенда, %','front_loss',100]
+  ];
+  panel.innerHTML='<h3>Сравнение с базовой конфигурацией</h3>'+
+    '<p class="muted">У обоих прогонов одинаковые поступления, горизонт и seed. Разность равна текущему значению минус базовое.</p>'+
+    '<div class="table"><table><thead><tr><th>Показатель</th><th>Базовый</th><th>Текущий</th><th>Разность</th></tr></thead><tbody>'+
+    metrics.map(([label,k,scale])=>'<tr><td>'+label+'</td><td>'+fmt(reference[k]*scale,3)+
+      '</td><td>'+fmt(current[k]*scale,3)+'</td><td>'+fmt((current[k]-reference[k])*scale,3)+'</td></tr>').join('')+
+    '</tbody></table></div>';
+}
+function setSource(text,label){
+  arrivalCsv=text;
+  form.elements.rate.disabled=text!==undefined;
+  $('clear').disabled=text===undefined;
+  $('source').textContent=label;
+}
+$('arrivals').onchange=async e=>{
+  const file=e.target.files[0]; if(!file) return;
+  if(file.size>1_000_000){
+    $('clear').click();
+    $('source').textContent='Файл больше 1 МБ. Используется генератор.';
+    return;
+  }
+  try{
+    setSource(await file.text(),'Будет использован CSV: '+file.name);
+  }catch(err){
+    $('clear').click(); $('source').textContent='CSV не прочитан: '+err.message;
+  }
+};
+$('demo').onclick=async()=>{
+  try{
+    const response=await fetch('/data/arrival_demo.csv');
+    if(!response.ok) throw Error('Демопоток не загружен');
+    $('arrivals').value='';
+    setSource(await response.text(),'Демопоток: 120 с, всплеск поступлений между 40 и 80 с.');
+    form.elements.horizon.value=120;
+    form.requestSubmit();
+  }catch(err){ $('source').textContent=err.message; }
+};
+$('clear').onclick=()=>{
+  $('arrivals').value='';
+  setSource(undefined,'Пуассоновский генератор. Для CSV заголовок arrival_s и время в секундах.');
+};
+$('seriesPanel').addEventListener('toggle', e => { if (e.target.open) pause(); });
+fetch('/api/presets').then(r=>r.json()).then(({presets,defaults})=>{
+  base=defaults;
+  for(const name of Object.keys(presets)) $('preset').add(new Option(labels[name]+' · '+name,name));
+  function loadPreset(){
+    $('clear').click(); apply(presets[$('preset').value]);
+  }
+  $('preset').onchange=loadPreset;
+  loadPreset(); form.requestSubmit();
+}).catch(err=>status.textContent=err.message);
+fetch('/api/experiments').then(r=>r.json()).then(rows=>{
+  const interval=(r,k,scale=1)=>fmt(r[k]*scale,2)+' ± '+fmt(r[k+'_ci95']*scale,2);
+  function showSeries(){
+    const mode=$('seriesMode').value;
+    const front=mode==='Фронтенд';
+    const baseline=r=>r.series==='Ресурсы' && +r.rate===8 && +r.workers===3;
+    const selected=rows.filter(r=>r.series===mode || (mode==='Чувствительность' && baseline(r)));
+    if(mode==='Чувствительность') selected.sort((a,b)=>a.capacity-b.capacity || a.mean-b.mean);
+    const columns=front?
+      ['Запр./с','Каналы','Статика, %','Ответ, с','Загрузка, %','Отказы, %']:
+      ['Запр./с','Воркеры','Очередь','Обраб., с','Фоновый ответ, с','Загрузка, %','Отказы, %'];
+    const values=r=>front?
+      [r.rate,r.front_channels,fmt(100*r.static_share),interval(r,'front_response'),
+       interval(r,'front_util',100),interval(r,'front_loss',100)]:
+      [r.rate,r.workers,r.capacity,r.mean,interval(r,'worker_response'),
+       interval(r,'worker_util',100),interval(r,'queue_loss',100)];
+    $('series').innerHTML='<p class="muted">'+(front?'Показатели динамического фронтенда.':
+      'Показатели очереди и пула воркеров. Базовая точка 8/3/10/3 общая для двух серий.')+
+      '</p><table><thead><tr>'+columns.map(x=>'<th>'+x+'</th>').join('')+
+      '</tr></thead><tbody>'+selected.map(r=>'<tr>'+values(r).map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+  }
+  $('seriesMode').onchange=showSeries;
+  showSeries();
+}).catch(err=>$('series').textContent=err.message);
+</script>
+</html>
